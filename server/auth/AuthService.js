@@ -129,6 +129,7 @@ export class AuthService {
       email: user.email,
       role: user.role,
       kycStatus: user.kycStatus || 'none',
+      stripeConnectId: user.stripeConnectId || null,
       createdAt: user.createdAt,
     };
   }

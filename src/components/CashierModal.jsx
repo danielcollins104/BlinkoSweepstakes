@@ -70,12 +70,13 @@ export default function CashierModal({
     zip: '',
     phone: '',
   });
-  const [redeemMethod, setRedeemMethod] = useState('giftcard');
+  const [redeemMethod, setRedeemMethod] = useState('stripe_bank');
   const [redeemCryptoAsset, setRedeemCryptoAsset] = useState('USDT_SOL');
   const [giftCardBrand, setGiftCardBrand] = useState('visa_virtual');
   const [redeemDest, setRedeemDest] = useState('');
   const [redeemAmount, setRedeemAmount] = useState('50');
   const [redemptions, setRedemptions] = useState([]);
+  const [connectStatus, setConnectStatus] = useState({ connected: false, accountId: null, payoutsReady: false });
 
   // History state
   const [historyData, setHistoryData] = useState({ orders: [], deposits: [], ledger: [] });
@@ -96,6 +97,15 @@ export default function CashierModal({
     if (!isGuest) {
       apiClient.getKycStatus().then(setKycStatus).catch(() => {});
       apiClient.myRedemptions().then((r) => setRedemptions(r.redemptions || [])).catch(() => {});
+      apiClient
+        .getStripeConnectStatus()
+        .then((st) => {
+          setConnectStatus(st);
+          if (st?.accountId) {
+            setRedeemDest((prev) => prev || st.accountId);
+          }
+        })
+        .catch(() => {});
     }
   }, [isOpen, initialTab, isGuest]);
 
@@ -110,9 +120,9 @@ export default function CashierModal({
     });
   }, [isOpen, isGuest, tab]);
 
-  // Live auto-polling for on-chain crypto confirmations
+  // Hands-free live auto-polling & address scanning for on-chain crypto deposits (works even without pasting txHash!)
   useEffect(() => {
-    if (!isOpen || !activeDeposit?.id || !activeDeposit?.txHash) return undefined;
+    if (!isOpen || !activeDeposit?.id) return undefined;
     if (!['awaiting_payment', 'confirming'].includes(activeDeposit.status)) return undefined;
     const timer = setInterval(async () => {
       try {
@@ -123,7 +133,7 @@ export default function CashierModal({
           soundEngine.playBucketLand(25);
           setFeedback({
             type: 'success',
-            message: `Verified on-chain! Credited ${Number(res.deposit.goldCoins).toLocaleString()} GC + ${Number(
+            message: `Auto-verified on-chain! Credited ${Number(res.deposit.goldCoins).toLocaleString()} GC + ${Number(
               res.deposit.freeSweepsCoins
             ).toFixed(2)} FREE SC.`,
           });
@@ -131,7 +141,7 @@ export default function CashierModal({
       } catch {}
     }, 12000);
     return () => clearInterval(timer);
-  }, [isOpen, activeDeposit?.id, activeDeposit?.txHash, activeDeposit?.status, onBalanceUpdate]);
+  }, [isOpen, activeDeposit?.id, activeDeposit?.status, onBalanceUpdate]);
 
   // Live auto-polling for Cash App confirmation
   useEffect(() => {
@@ -277,11 +287,22 @@ export default function CashierModal({
         receiptRef: cashAppReceiptRef.trim() || undefined,
       });
       setActiveOrder(res.order);
-      soundEngine.playBucketLand(5);
-      setFeedback({
-        type: 'success',
-        message: `Order ${res.order.orderRef} submitted! Keep this window open or keep playing — your GC & FREE SC credit automatically on confirmation.`,
-      });
+      if (res.autoCredited && res.balance) {
+        onBalanceUpdate?.(res.balance);
+        soundEngine.playBucketLand(25);
+        setFeedback({
+          type: 'success',
+          message: `Cash App receipt auto-verified! Credited ${Number(res.order.goldCoins).toLocaleString()} GC + ${Number(
+            res.order.freeSweepsCoins
+          ).toFixed(2)} FREE SC!`,
+        });
+      } else {
+        soundEngine.playBucketLand(5);
+        setFeedback({
+          type: 'success',
+          message: `Order ${res.order.orderRef} submitted! Keep this window open or keep playing — your GC & FREE SC credit automatically on confirmation.`,
+        });
+      }
     } catch (err) {
       setFeedback({ type: 'error', message: err.message });
     } finally {
@@ -289,16 +310,31 @@ export default function CashierModal({
     }
   };
 
-  const handleStripeCheckout = async () => {
+  const handleStripeCheckout = async (preferredMethod = null) => {
     setBusy(true);
     setFeedback(null);
     try {
       const payload = activePkg.isCustom
-        ? { packageId: activePkg.id, customAmountUsd: activePkg.priceUsd }
-        : { packageId: activePkg.id };
+        ? { packageId: activePkg.id, customAmountUsd: activePkg.priceUsd, preferredMethod }
+        : { packageId: activePkg.id, preferredMethod };
       const res = await apiClient.createStripeCheckout(payload);
       if (res.checkoutUrl) {
         window.location.assign(res.checkoutUrl);
+      }
+    } catch (err) {
+      setFeedback({ type: 'error', message: err.message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConnectOnboard = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await apiClient.createStripeConnectOnboard();
+      if (res.onboardingUrl) {
+        window.location.assign(res.onboardingUrl);
       }
     } catch (err) {
       setFeedback({ type: 'error', message: err.message });
@@ -363,10 +399,13 @@ export default function CashierModal({
         },
       });
       setKycStatus({ status: res.status, note: null });
-      soundEngine.playBucketLand(3);
+      soundEngine.playBucketLand(res.status === 'verified' ? 15 : 3);
       setFeedback({
         type: 'success',
-        message: 'Identity submitted! An operator will verify your KYC shortly.',
+        message:
+          res.status === 'verified'
+            ? 'Identity verified automatically! Instant automated prize payouts are now unlocked.'
+            : 'Identity submitted for compliance review.',
       });
     } catch (err) {
       setFeedback({ type: 'error', message: err.message });
@@ -380,19 +419,28 @@ export default function CashierModal({
     setBusy(true);
     setFeedback(null);
     try {
+      const resolvedDest =
+        redeemDest.trim() ||
+        (redeemMethod === 'stripe_bank' && connectStatus?.accountId ? connectStatus.accountId : '') ||
+        (redeemMethod === 'giftcard' ? user?.email : '');
       const res = await apiClient.redeem({
         amountSC: Number(redeemAmount),
         method: redeemMethod,
         cryptoAsset: redeemMethod === 'crypto' ? redeemCryptoAsset : undefined,
         giftCardBrand: redeemMethod === 'giftcard' ? giftCardBrand : undefined,
-        destination: redeemDest.trim() || (redeemMethod === 'giftcard' ? user?.email : ''),
+        destination: resolvedDest,
       });
       if (res.balance) onBalanceUpdate?.(res.balance);
       setRedemptions((prev) => [res.redemption, ...prev]);
-      soundEngine.playBucketLand(15);
+      soundEngine.playBucketLand(25);
       setFeedback({
         type: 'success',
-        message: `Payout request ${res.redemption.id} ($${res.redemption.amountUsd.toFixed(2)}) queued for live settlement!`,
+        message:
+          res.autoPaid || res.redemption?.status === 'paid'
+            ? `INSTANT PAYOUT SENT! $${res.redemption.amountUsd.toFixed(2)} transferred automatically (Receipt: ${
+                res.redemption.receipt || res.redemption.id
+              }).`
+            : `Payout request ${res.redemption.id} ($${res.redemption.amountUsd.toFixed(2)}) queued for settlement!`,
       });
     } catch (err) {
       setFeedback({ type: 'error', message: err.message });
@@ -602,11 +650,14 @@ export default function CashierModal({
 
                       <div className="quote-meta">
                         Spot Oracle: ${Number(activeDeposit.priceUsd).toLocaleString()} ({activeDeposit.priceSources?.join(', ')}) •
-                        Required confirmations: {activeDeposit.requiredConfirmations}
+                        Required confirmations: {activeDeposit.requiredConfirmations} •{' '}
+                        <strong>Auto-Detecting On-Chain Every 12s</strong>
                       </div>
 
                       <form onSubmit={handleVerifyCryptoTx} className="tx-verify-form">
-                        <label htmlFor="crypto-tx-hash">Paste Transaction Hash / Signature After Sending</label>
+                        <label htmlFor="crypto-tx-hash">
+                          Auto-credits automatically once confirmed — or paste txHash for instant check:
+                        </label>
                         <div className="inline-input">
                           <input
                             id="crypto-tx-hash"
@@ -630,17 +681,37 @@ export default function CashierModal({
 
             {/* CASH APP RAIL */}
             {rail === 'cashapp' && (
-              <div className="rail-panel">
-                <div className="field">
-                  <label htmlFor="cashapp-sender-tag">Your Cash App $Cashtag (for instant matching)</label>
-                  <input
-                    id="cashapp-sender-tag"
-                    type="text"
-                    placeholder="$YourCashtag"
-                    value={senderTag}
-                    onChange={(e) => setSenderTag(e.target.value)}
-                  />
-                </div>
+              <div className="rail-panel stack-form">
+                {config?.stripe?.enabled && (
+                  <div className="card-option-box">
+                    <h3>Instant Cash App Pay — 100% Automatic Credit</h3>
+                    <p className="modal-sub">
+                      Scan or approve in Cash App via Stripe Checkout — your Gold Coins &amp; FREE Sweeps Coins credit automatically in seconds!
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => handleStripeCheckout('cashapp')}
+                      disabled={busy}
+                    >
+                      <DollarSign size={16} aria-hidden="true" />
+                      <span>Pay ${activePkg.priceUsd.toFixed(2)} Instantly via Cash App Pay</span>
+                    </button>
+                  </div>
+                )}
+
+                <div className="card-option-box stack-form">
+                  <h3>{config?.stripe?.enabled ? 'Alternative: Direct $Cashtag Transfer' : 'Cash App $Cashtag Transfer'}</h3>
+                  <div className="field">
+                    <label htmlFor="cashapp-sender-tag">Your Cash App $Cashtag</label>
+                    <input
+                      id="cashapp-sender-tag"
+                      type="text"
+                      placeholder="$YourCashtag"
+                      value={senderTag}
+                      onChange={(e) => setSenderTag(e.target.value)}
+                    />
+                  </div>
 
                 {!activeOrder ? (
                   <button type="button" className="btn-primary" onClick={handleCreateCashAppOrder} disabled={busy}>
@@ -730,6 +801,7 @@ export default function CashierModal({
                     </div>
                   </div>
                 )}
+                </div>
               </div>
             )}
 
@@ -739,7 +811,7 @@ export default function CashierModal({
                 <div className="card-option-box">
                   <h3>Option A: Live Stripe Checkout (Visa / Mastercard / Apple Pay)</h3>
                   {config?.stripe?.enabled ? (
-                    <button type="button" className="btn-primary" onClick={handleStripeCheckout} disabled={busy}>
+                    <button type="button" className="btn-primary" onClick={() => handleStripeCheckout('card')} disabled={busy}>
                       <CreditCard size={16} aria-hidden="true" />
                       <span>Pay ${activePkg.priceUsd.toFixed(2)} via Stripe Checkout</span>
                     </button>
@@ -906,7 +978,27 @@ export default function CashierModal({
                 )}
 
                 <form onSubmit={handleRedeemSubmit} className="redeem-form stack-form">
-                  <h3>Request Live Prize Payout</h3>
+                  <h3>Instant Automated Prize Payouts</h3>
+
+                  {redeemMethod === 'stripe_bank' && config?.stripe?.enabled && (
+                    <div className="card-option-box">
+                      {connectStatus?.connected ? (
+                        <p className="modal-sub">
+                          ✅ <strong>Instant Automated Payout Account Linked</strong> (<code>{connectStatus.accountId}</code>) — payouts execute automatically to your linked Cash App Card/Routing, Debit Card, or Bank!
+                        </p>
+                      ) : (
+                        <div className="stack-form">
+                          <p className="modal-sub">
+                            Link your <strong>Cash App (Routing or Cash Card)</strong>, <strong>Visa/Mastercard Debit Card</strong>, or <strong>US Bank</strong> once via Stripe Express for <strong>100% automatic instant payouts</strong>:
+                          </p>
+                          <button type="button" className="btn-secondary" onClick={handleConnectOnboard} disabled={busy}>
+                            <ExternalLink size={15} aria-hidden="true" /> Connect Instant Payout Account (60s Setup)
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="method-grid">
                     {redemptionMethods.map((m) => (
                       <button

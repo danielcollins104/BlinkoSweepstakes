@@ -15,7 +15,11 @@ export const STRIPE_WEBHOOK_EVENTS = [
 
 /**
  * Live Stripe REST API Client (zero external SDK dependency, uses native fetch).
- * Active automatically when STRIPE_SECRET_KEY is configured in environment.
+ * Supports:
+ * - Instant Checkout Sessions (Card, Apple Pay, Google Pay, & Cash App Pay)
+ * - Stripe Connect Express self-serve player onboarding (Debit Card, Cash App Routing, Bank)
+ * - Automated live Transfers & Payouts
+ * - Constant-time HMAC-SHA256 Webhook verification
  */
 export class StripeGateway {
   constructor({ env = {}, fetchImpl } = {}) {
@@ -33,6 +37,8 @@ export class StripeGateway {
   publicConfig() {
     return {
       enabled: this.enabled,
+      cashAppPayEnabled: this.enabled,
+      connectPayoutsEnabled: this.enabled,
       publishableKey: this.enabled ? this.publishableKey : null,
       webhookConfigured: Boolean(this.webhookSecret),
       webhookEvents: STRIPE_WEBHOOK_EVENTS,
@@ -62,7 +68,7 @@ export class StripeGateway {
     if (!this.enabled) throw new Error('Stripe is not configured on this server.');
     const headers = { Authorization: `Bearer ${this.secretKey}` };
     const init = { method, headers };
-    let url = `${this.apiBase}${endpoint}`;
+    const url = `${this.apiBase}${endpoint}`;
     if (params && method === 'POST') {
       headers['Content-Type'] = 'application/x-www-form-urlencoded';
       init.body = StripeGateway._encodeForm(params);
@@ -70,14 +76,29 @@ export class StripeGateway {
     const res = await this.fetch(url, init);
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data?.error?.message || `Stripe API error (${res.status})`);
+      const err = new Error(data?.error?.message || `Stripe API error (${res.status})`);
+      err.stripeCode = data?.error?.code || null;
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
 
-  async createCheckoutSession({ sessionRef, packageTitle, amountUsd, goldCoins, freeSweepsCoins, customerEmail, successUrl, cancelUrl, userId, packageId }) {
+  async createCheckoutSession({
+    sessionRef,
+    packageTitle,
+    amountUsd,
+    goldCoins,
+    freeSweepsCoins,
+    customerEmail,
+    successUrl,
+    cancelUrl,
+    userId,
+    packageId,
+    preferredMethod = null,
+  }) {
     const unitAmountCents = Math.round(Number(amountUsd) * 100);
-    return this._request('POST', '/checkout/sessions', {
+    const basePayload = {
       mode: 'payment',
       customer_email: customerEmail || undefined,
       client_reference_id: sessionRef,
@@ -102,12 +123,66 @@ export class StripeGateway {
         packageId,
         goldCoins: String(goldCoins),
         freeSweepsCoins: String(freeSweepsCoins),
+        preferredMethod: preferredMethod || 'auto',
       },
-    });
+    };
+
+    // When player chooses Instant Cash App Pay, prioritize Cash App Pay in Stripe Checkout
+    // with automatic fallback to Stripe's dynamic payment methods if Cash App Pay isn't toggled yet.
+    if (preferredMethod === 'cashapp') {
+      try {
+        return await this._request('POST', '/checkout/sessions', {
+          ...basePayload,
+          payment_method_types: ['cashapp', 'card'],
+        });
+      } catch {
+        return this._request('POST', '/checkout/sessions', basePayload);
+      }
+    }
+
+    return this._request('POST', '/checkout/sessions', basePayload);
   }
 
   async retrieveCheckoutSession(stripeSessionId) {
     return this._request('GET', `/checkout/sessions/${encodeURIComponent(stripeSessionId)}`);
+  }
+
+  /**
+   * Creates a Stripe Connect Express recipient account for automated instant payouts
+   * (supports Cash App Debit Card / Cash App Routing & Account #, Visa/MC Debit, and US Bank Accounts).
+   */
+  async createExpressAccount({ email, userId, legalName }) {
+    const parts = String(legalName || '').trim().split(/\s+/).filter(Boolean);
+    const firstName = parts[0] || undefined;
+    const lastName = parts.length > 1 ? parts.slice(1).join(' ') : undefined;
+    return this._request('POST', '/accounts', {
+      type: 'express',
+      country: 'US',
+      email: email || undefined,
+      business_type: 'individual',
+      capabilities: {
+        transfers: { requested: 'true' },
+      },
+      individual: {
+        first_name: firstName,
+        last_name: lastName,
+        email: email || undefined,
+      },
+      metadata: { userId },
+    });
+  }
+
+  async createAccountOnboardingLink({ accountId, refreshUrl, returnUrl }) {
+    return this._request('POST', '/account_links', {
+      account: accountId,
+      refresh_url: refreshUrl,
+      return_url: returnUrl,
+      type: 'account_onboarding',
+    });
+  }
+
+  async retrieveAccount(accountId) {
+    return this._request('GET', `/accounts/${encodeURIComponent(accountId)}`);
   }
 
   /**

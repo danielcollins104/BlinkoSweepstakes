@@ -21,7 +21,9 @@
   "vars": {
     "GEO_ENFORCE": "true",
     "PUBLIC_ORIGIN": "https://blinkosweepstakes.oopsiwon.com",
-    "CASHTAG": "$Jimboxx1953"
+    "CASHTAG": "$Jimboxx1953",
+    "AUTO_APPROVE_KYC": "true",
+    "AUTO_PAYOUT_MAX_USD": "2500"
   },
   "durable_objects": {
     "bindings": [

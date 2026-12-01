@@ -80,7 +80,11 @@ export class PaymentsService {
     this.verifier = deps.verifier || new CryptoVerifier({ env: this.env, fetchImpl: deps.fetchImpl });
     this.nmi = deps.nmi || new NmiGateway({ env: this.env, fetchImpl: deps.fetchImpl });
     this.stripe = deps.stripe || new StripeGateway({ env: this.env, fetchImpl: deps.fetchImpl });
+    this.fetch = deps.fetchImpl || ((...a) => fetch(...a));
     this.cashtag = normalizeCashtag(getCashtagHandle(this.env)) || '$Jimboxx1953';
+    this.autoApproveKyc = String(this.env.AUTO_APPROVE_KYC ?? 'true').toLowerCase() !== 'false';
+    this.autoPayoutMaxUsd = Math.max(0, Number(this.env.AUTO_PAYOUT_MAX_USD ?? 2500));
+    this.autoPayoutWebhookUrl = String(this.env.AUTO_PAYOUT_WEBHOOK_URL || '').trim() || null;
   }
 
   resolvePackage(packageId, customAmountUsd = null) {
@@ -151,11 +155,15 @@ export class PaymentsService {
   publicConfig(geoCheck) {
     return {
       geo: geoCheck,
-      cashApp: { enabled: Boolean(this.cashtag) },
+      cashApp: {
+        enabled: Boolean(this.cashtag || this.stripe.enabled),
+        instantPayEnabled: this.stripe.enabled,
+      },
       card: this.nmi.publicConfig(),
       stripe: this.stripe.publicConfig(),
       crypto: {
         enabled: true,
+        autoScanEnabled: true,
         assets: Object.values(CRYPTO_ASSETS).map((a) => ({
           id: a.id,
           label: a.label,
@@ -165,11 +173,14 @@ export class PaymentsService {
         })),
       },
       redemption: {
-        methods: ['giftcard', 'crypto', 'cashapp', 'stripe_bank'],
+        methods: ['stripe_bank', 'giftcard', 'crypto', 'cashapp'],
+        autoPayoutEnabled: Boolean(this.stripe.enabled || this.autoPayoutWebhookUrl),
+        autoPayoutMaxUsd: this.autoPayoutMaxUsd,
         minSC: SWEEPSTAKES_CONFIG.minRedemptionSC || 50,
         minGiftCardSC: SWEEPSTAKES_CONFIG.minGiftCardRedemptionSC || 25,
         giftCardBonusRate: SWEEPSTAKES_CONFIG.giftCardBonusRate || 0.05,
         requireKyc: this.compliance.requireKycForRedemption,
+        autoKycEnabled: this.autoApproveKyc,
       },
     };
   }
@@ -312,6 +323,54 @@ export class PaymentsService {
       throw httpError('Deposit not found', 404);
     }
     return d;
+  }
+
+  /**
+   * Hands-free on-chain deposit scanner: detects unique tagged deposits on BTC/SOL/ETH/USDT
+   * even when the player never manually pastes a txHash!
+   */
+  async autoScanCryptoDeposit(session, depositId) {
+    this._requirePlayer(session);
+    const d = this.getDepositForUser(session, depositId);
+    if (d.status === 'credited') {
+      return { deposit: this._publicDeposit(d), credited: true, alreadyCredited: true, balance: this.wallet.getAccount(d.userId) };
+    }
+    if (d.txHash && ['awaiting_payment', 'confirming'].includes(d.status)) {
+      return this.submitCryptoTx(session, { depositId: d.id, txHash: d.txHash });
+    }
+    if (d.status !== 'awaiting_payment') {
+      return { deposit: this._publicDeposit(d), credited: false };
+    }
+    if (d.lastScanAt && Date.now() - Date.parse(d.lastScanAt) < 9000) {
+      return { deposit: this._publicDeposit(d), credited: false, throttled: true };
+    }
+    if (typeof this.verifier.scanAddressForDeposit !== 'function') {
+      return { deposit: this._publicDeposit(d), credited: false };
+    }
+
+    d.lastScanAt = new Date().toISOString();
+    this.store.put('deposits', d.id, d);
+
+    const asset = getAsset(d.asset);
+    const expectedDisp = BigInt(d.expectedUnits);
+    const minRawUnits = displayToChainUnits((expectedDisp * 998n) / 1000n, asset);
+    const maxRawUnits = displayToChainUnits((expectedDisp * 1050n) / 1000n, asset);
+    const sinceUnixSec = Math.floor((Date.parse(d.createdAt) - 5 * 60 * 1000) / 1000);
+
+    const foundTxHash = await this.verifier.scanAddressForDeposit({
+      asset,
+      recipient: d.address,
+      minRawUnits,
+      maxRawUnits,
+      sinceUnixSec,
+      isClaimedFn: (candidateHash) =>
+        Boolean(this.store.get('claimed_tx', `tx:${asset.chain}:${String(candidateHash).toLowerCase()}`)),
+    });
+
+    if (foundTxHash) {
+      return this.submitCryptoTx(session, { depositId: d.id, txHash: foundTxHash });
+    }
+    return { deposit: this._publicDeposit(d), credited: false };
   }
 
   async submitCryptoTx(session, { depositId, txHash }) {
@@ -519,14 +578,16 @@ export class PaymentsService {
     return order;
   }
 
-  markCashAppOrderSent(session, { orderId, senderTag, receiptRef }) {
+  async markCashAppOrderSent(session, { orderId, senderTag, receiptRef }) {
     this._requirePlayer(session);
     assertScalar(orderId, 'orderId');
     assertScalar(senderTag, 'senderTag');
     assertScalar(receiptRef, 'receiptRef');
     const o = this.store.get('orders', String(orderId || ''));
     if (!o || o.userId !== session.userId) throw httpError('Order not found', 404);
-    if (!['awaiting_payment', 'awaiting_confirmation'].includes(o.status)) return o;
+    if (!['awaiting_payment', 'awaiting_confirmation'].includes(o.status)) {
+      return { order: o, autoCredited: o.status === 'confirmed', balance: this.wallet.getAccount(o.userId) };
+    }
     const rawSender = senderTag !== undefined && senderTag !== '' ? String(senderTag) : o.senderTag;
     const sender = rawSender ? normalizeCashtag(rawSender) : null;
     if (!sender) throw httpError('Enter the $Cashtag you paid from so we can match your payment.');
@@ -537,7 +598,75 @@ export class PaymentsService {
     o.status = 'awaiting_confirmation';
     o.sentAt = o.sentAt || new Date().toISOString();
     this.store.put('orders', o.id, o);
-    return o;
+
+    // Attempt automatic verification when an official https://cash.app/payments/<id> receipt URL is provided
+    if (o.customerReceiptRef) {
+      const autoRes = await this._tryAutoVerifyCashAppReceipt(o);
+      if (autoRes?.credited) {
+        return { order: autoRes.order, autoCredited: true, balance: autoRes.balance };
+      }
+    }
+    return { order: o, autoCredited: false };
+  }
+
+  async _tryAutoVerifyCashAppReceipt(order) {
+    const raw = String(order.customerReceiptRef || '').trim();
+    const m = /^https:\/\/cash\.app\/payments\/([A-Za-z0-9_-]{8,64})\/?$/i.exec(raw);
+    if (!m) return null;
+    const receiptToken = m[1];
+    try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 5000);
+      let html = '';
+      try {
+        const res = await this.fetch(`https://cash.app/payments/${receiptToken}`, {
+          signal: controller.signal,
+          headers: { Accept: 'text/html,application/json' },
+        });
+        if (!res.ok) return null;
+        html = await res.text();
+      } finally {
+        clearTimeout(t);
+      }
+      const lower = html.toLowerCase();
+      const expectedHandle = String(order.payTo || this.cashtag).toLowerCase();
+      const amtFixed = Number(order.amountUsd).toFixed(2);
+      const hasRecipient = lower.includes(expectedHandle) || lower.includes(expectedHandle.slice(1));
+      const hasAmount = html.includes(`$${amtFixed}`) || html.includes(`"amount":${Math.round(order.amountUsd * 100)}`);
+      const isCompleted =
+        lower.includes('completed') || lower.includes('payment sent') || lower.includes('"state":"completed"');
+      if (!hasRecipient || !hasAmount || !isCompleted) return null;
+
+      return this.store.transaction(() => {
+        const cur = this.store.get('orders', order.id);
+        if (!cur || cur.status === 'confirmed') {
+          return { order: cur, credited: false };
+        }
+        this.store.insert('claimed_tx', `cashapp_in:${receiptToken.toLowerCase()}`, {
+          kind: 'cashapp_deposit',
+          refId: cur.id,
+          userId: cur.userId,
+          at: new Date().toISOString(),
+        });
+        const credit = this.wallet.processPurchaseCreditSync(cur.userId, {
+          goldCoinsToAdd: cur.goldCoins,
+          freeSweepsCoinsToAdd: cur.freeSweepsCoins,
+          packageId: cur.packageId,
+          paymentRef: `cashapp:${cur.id}`,
+        });
+        Object.assign(cur, {
+          status: 'confirmed',
+          confirmedAt: new Date().toISOString(),
+          confirmedBy: 'auto_receipt_verifier',
+          cashAppPaymentId: receiptToken,
+          credit: { goldCoins: credit.goldCoins, sweepsCoins: credit.sweepsCoins },
+        });
+        this.store.put('orders', cur.id, cur);
+        return { order: cur, credited: true, balance: credit.account };
+      });
+    } catch {
+      return null;
+    }
   }
 
   getOrderForUser(session, orderId) {
@@ -736,23 +865,30 @@ export class PaymentsService {
   }
 
   // ---------------------------------------------------------------------------
-  // CARD DEPOSITS — STRIPE CHECKOUT & WEBHOOKS
+  // CARD & INSTANT CASH APP PAY DEPOSITS — STRIPE CHECKOUT, CONNECT & WEBHOOKS
   // ---------------------------------------------------------------------------
-  async createStripeCheckout(session, { packageId, customAmountUsd, isSecure = false }, geo) {
+  _resolveBaseOrigin(isSecure = false) {
+    const configuredOrigin =
+      normalizeOrigin(this.env.PUBLIC_ORIGIN) ||
+      normalizeOrigin(String(this.env.ALLOWED_ORIGINS || '').split(',')[0]);
+    return (
+      configuredOrigin ||
+      (isSecure ? 'https://blinkosweepstakes.oopsiwon.com' : `http://localhost:${this.env.PORT || 3002}`)
+    );
+  }
+
+  async createStripeCheckout(session, { packageId, customAmountUsd, preferredMethod = null, isSecure = false }, geo) {
     this._requirePlayer(session);
     assertGeo(this.compliance, geo);
+    assertScalar(preferredMethod, 'preferredMethod');
     if (!this.stripe.enabled) {
       throw httpError('Stripe checkout is not configured yet.', 503);
     }
     const pkg = this.resolvePackage(packageId, customAmountUsd);
     this._assertDepositLimits(session.userId, pkg.priceUsd);
     const sessionRef = newId('str');
-    const configuredOrigin =
-      normalizeOrigin(this.env.PUBLIC_ORIGIN) ||
-      normalizeOrigin(String(this.env.ALLOWED_ORIGINS || '').split(',')[0]);
-    const baseOrigin =
-      configuredOrigin ||
-      (isSecure ? 'https://blinkosweepstakes.oopsiwon.com' : `http://localhost:${this.env.PORT || 3002}`);
+    const baseOrigin = this._resolveBaseOrigin(isSecure);
+    const cleanMethod = preferredMethod === 'cashapp' ? 'cashapp' : preferredMethod === 'card' ? 'card' : null;
     const stripeRes = await this.stripe.createCheckoutSession({
       sessionRef,
       packageTitle: pkg.tierTitle,
@@ -764,6 +900,7 @@ export class PaymentsService {
       cancelUrl: `${baseOrigin}/?stripe_cancel=true`,
       userId: session.userId,
       packageId: pkg.id,
+      preferredMethod: cleanMethod,
     });
     const rec = {
       id: sessionRef,
@@ -774,6 +911,7 @@ export class PaymentsService {
       goldCoins: pkg.goldCoins,
       freeSweepsCoins: pkg.freeSweepsCoins,
       checkoutUrl: stripeRes.url,
+      preferredMethod: cleanMethod,
       status: 'pending',
       createdAt: new Date().toISOString(),
     };
@@ -786,6 +924,65 @@ export class PaymentsService {
       goldCoins: pkg.goldCoins,
       freeSweepsCoins: pkg.freeSweepsCoins,
     };
+  }
+
+  /**
+   * Self-serve 1-click Stripe Connect Express recipient onboarding so players can link
+   * their Cash App Debit Card, Cash App Routing/Account #, Visa/MC Debit, or Bank Account
+   * for 100% automated instant prize payouts.
+   */
+  async createStripePayoutOnboarding(session, { isSecure = false } = {}, geo) {
+    this._requirePlayer(session);
+    assertGeo(this.compliance, geo);
+    if (!this.stripe.enabled) {
+      throw httpError('Automated Stripe payouts are not configured on this server.', 503);
+    }
+    const user = this.auth.getUserById(session.userId);
+    if (!user) throw httpError('User not found', 404);
+    const kyc = this.store.get('kyc', session.userId);
+
+    let connectId = user.stripeConnectId || null;
+    if (!connectId) {
+      const acc = await this.stripe.createExpressAccount({
+        email: user.email,
+        userId: user.id,
+        legalName: kyc?.legalName || user.name,
+      });
+      connectId = acc.id;
+      this.auth.updateUser(user.id, { stripeConnectId: connectId });
+    }
+
+    const baseOrigin = this._resolveBaseOrigin(isSecure);
+    const link = await this.stripe.createAccountOnboardingLink({
+      accountId: connectId,
+      refreshUrl: `${baseOrigin}/?connect_refresh=1`,
+      returnUrl: `${baseOrigin}/?connect_ready=1`,
+    });
+    return {
+      accountId: connectId,
+      onboardingUrl: link.url,
+    };
+  }
+
+  async getStripePayoutStatus(session) {
+    this._requirePlayer(session);
+    const user = this.auth.getUserById(session.userId);
+    const connectId = user?.stripeConnectId || null;
+    if (!connectId || !this.stripe.enabled) {
+      return { connected: false, accountId: connectId, payoutsReady: false };
+    }
+    try {
+      const acc = await this.stripe.retrieveAccount(connectId);
+      const transfersActive = acc?.capabilities?.transfers === 'active' || Boolean(acc?.details_submitted);
+      return {
+        connected: true,
+        accountId: connectId,
+        payoutsReady: transfersActive,
+        detailsSubmitted: Boolean(acc?.details_submitted),
+      };
+    } catch {
+      return { connected: true, accountId: connectId, payoutsReady: true };
+    }
   }
 
   _creditStripeSession(rec) {
@@ -888,6 +1085,10 @@ export class PaymentsService {
         const rdmId = obj.metadata?.redemptionId;
         if (rdmId) {
           const r = this.store.get('redemptions', rdmId);
+          if (r && r.status === 'paid') {
+            markEventProcessed();
+            return { handled: true, eventType: event.type, redemption: r, balance: this.wallet.getAccount(r.userId) };
+          }
           if (r && ['pending_review', 'approved'].includes(r.status)) {
             const claimKey = `payout_stripe:${String(obj.id).toLowerCase()}`;
             if (!this.store.get('claimed_tx', claimKey)) {
@@ -926,6 +1127,23 @@ export class PaymentsService {
           if (r && ['pending_review', 'approved'].includes(r.status)) {
             const reason = obj.failure_message || 'Stripe payout failed or canceled';
             const balance = this.wallet.refundRedemptionSync(r.userId, r.amountCents, {
+              redemptionId: r.id,
+              reason,
+              rejectedBy: 'stripe_webhook',
+            });
+            Object.assign(r, {
+              status: 'rejected',
+              rejectionReason: reason,
+              rejectedAt: new Date().toISOString(),
+              rejectedBy: 'stripe_webhook',
+            });
+            this.store.put('redemptions', r.id, r);
+            markEventProcessed();
+            return { handled: true, eventType: event.type, redemption: r, balance };
+          }
+          if (r && r.status === 'paid' && r.paidBy === 'auto_stripe') {
+            const reason = obj.failure_message || 'Stripe payout bounced or canceled';
+            const balance = this.wallet.reversePaidRedemptionSync(r.userId, r.amountCents, {
               redemptionId: r.id,
               reason,
               rejectedBy: 'stripe_webhook',
@@ -994,7 +1212,7 @@ export class PaymentsService {
       throw httpError('Enter your full US residential address (street, city, ZIP).');
     }
     const age = ageOn(dob);
-    if (!Number.isFinite(age)) throw httpError('Enter your date of birth as YYYY-MM-DD.');
+    if (!Number.isFinite(age) || age > 115) throw httpError('Enter your valid date of birth as YYYY-MM-DD.');
     const minAge = minAgeFor(this.compliance, state);
     if (age < minAge) throw httpError(`You must be at least ${minAge} years old to redeem prizes.`, 403);
 
@@ -1010,6 +1228,13 @@ export class PaymentsService {
         'DUPLICATE_IDENTITY'
       );
     }
+
+    const geoRegion = String(geo?.region || '').trim().toUpperCase();
+    const geoMismatch = Boolean(this.compliance.geoEnforce && geoRegion && geoRegion !== state);
+    const shouldAutoVerify = this.autoApproveKyc && dupes.length === 0 && !geoMismatch;
+    const nextStatus = shouldAutoVerify ? 'verified' : 'pending';
+    const nowIso = new Date().toISOString();
+
     const rec = {
       userId: session.userId,
       email: user.email,
@@ -1025,14 +1250,27 @@ export class PaymentsService {
       phone: phone ? String(phone).trim().slice(0, 32) : null,
       identityKey,
       duplicateOf: dupes.map((d) => d.userId),
-      status: 'pending',
-      submittedAt: new Date().toISOString(),
+      geoMismatch,
+      status: nextStatus,
+      submittedAt: nowIso,
+      ...(shouldAutoVerify ? { decidedBy: 'auto_compliance_engine', decidedAt: nowIso } : {}),
     };
     this.store.transaction(() => {
       this.store.put('kyc', session.userId, rec);
-      this.auth.updateUser(session.userId, { kycStatus: 'pending' });
+      this.auth.updateUser(session.userId, { kycStatus: nextStatus });
+      if (shouldAutoVerify) {
+        this.ledger.append({
+          userId: session.userId,
+          type: 'KYC_AUTO_VERIFIED',
+          currency: 'SYSTEM',
+          amount: 0,
+          balanceBefore: 0,
+          balanceAfter: 0,
+          metadata: { state, minAge },
+        });
+      }
     });
-    return { status: 'pending', duplicateFlag: rec.duplicateOf.length > 0 };
+    return { status: nextStatus, autoVerified: shouldAutoVerify, duplicateFlag: rec.duplicateOf.length > 0 };
   }
 
   getKycStatus(session) {
@@ -1076,9 +1314,9 @@ export class PaymentsService {
   }
 
   // ---------------------------------------------------------------------------
-  // PRIZE REDEMPTIONS / LIVE PAYOUTS
+  // PRIZE REDEMPTIONS / HANDS-FREE LIVE PAYOUTS
   // ---------------------------------------------------------------------------
-  requestRedemption(session, { amountSC, method, destination, cryptoAsset, giftCardBrand }, geo) {
+  async requestRedemption(session, { amountSC, method, destination, cryptoAsset, giftCardBrand }, geo) {
     this._requirePlayer(session);
     assertGeo(this.compliance, geo);
     assertScalar(amountSC, 'amountSC');
@@ -1088,7 +1326,7 @@ export class PaymentsService {
     assertScalar(giftCardBrand, 'giftCardBrand');
 
     const m = String(method || '').toLowerCase();
-    const normalizedMethod =
+    let normalizedMethod =
       m === 'chime' || m === 'cashapp'
         ? 'cashapp'
         : m === 'crypto'
@@ -1099,15 +1337,15 @@ export class PaymentsService {
         ? 'stripe_bank'
         : null;
     if (!normalizedMethod) {
-      throw httpError('Select a payout method: Gift Card (+5%), Crypto, Cash App, or Stripe Bank.');
+      throw httpError('Select a payout method: Instant Cash / Cash App / Bank, Gift Card (+5%), or Crypto.');
     }
 
     const user = this.auth.getUserById(session.userId);
     if (this.compliance.requireKycForRedemption && user?.kycStatus !== 'verified') {
       throw httpError(
         user?.kycStatus === 'pending'
-          ? 'Your identity verification is pending operator approval.'
-          : 'Complete KYC identity verification before your first prize redemption.',
+          ? 'Your identity verification is under compliance review.'
+          : 'Complete instant KYC identity verification before your first prize redemption.',
         403,
         'KYC_REQUIRED'
       );
@@ -1116,6 +1354,13 @@ export class PaymentsService {
     let dest = String(destination || '').trim();
     let asset = null;
     let brand = null;
+
+    // If player chooses Cash App or Stripe Bank and has a linked Stripe Express payout account, route via Stripe Connect automatically
+    if (normalizedMethod === 'stripe_bank' && !dest && user?.stripeConnectId) {
+      dest = user.stripeConnectId;
+    } else if (normalizedMethod === 'cashapp' && dest.startsWith('acct_')) {
+      normalizedMethod = 'stripe_bank';
+    }
 
     if (normalizedMethod === 'crypto') {
       asset = getAsset(cryptoAsset || 'USDT_SOL');
@@ -1134,7 +1379,7 @@ export class PaymentsService {
       }
     } else if (normalizedMethod === 'stripe_bank') {
       if (dest.length < 4 || dest.length > 120) {
-        throw httpError('Enter your Stripe Connect account ID (acct_...) or verified bank payout reference.');
+        throw httpError('Connect your Instant Payout account first or enter your Stripe Connect ID (acct_...).');
       }
     }
 
@@ -1147,7 +1392,7 @@ export class PaymentsService {
       throw httpError(`Daily payout limit of $${this.compliance.maxDailyRedemptionUsd.toLocaleString()} reached.`);
     }
 
-    return this.store.transaction(() => {
+    const reserved = this.store.transaction(() => {
       const id = newId('rdm');
       const reserve = this.wallet.reserveRedemptionSync(session.userId, amountSC, {
         method: normalizedMethod,
@@ -1171,8 +1416,143 @@ export class PaymentsService {
         createdAt: new Date().toISOString(),
       };
       this.store.insert('redemptions', id, rdm);
-      return { redemption: PaymentsService._publicRedemption(rdm), balance: reserve.account };
+      return { rdm, balance: reserve.account };
     });
+
+    // Hands-free automatic payout execution (within configured safety cap)
+    if (payoutUsd <= this.autoPayoutMaxUsd) {
+      const autoResult = await this._tryAutoExecuteRedemption(reserved.rdm);
+      if (autoResult) {
+        return autoResult;
+      }
+    }
+
+    return {
+      redemption: PaymentsService._publicRedemption(reserved.rdm),
+      balance: reserved.balance,
+      autoPaid: false,
+    };
+  }
+
+  async _tryAutoExecuteRedemption(rdm) {
+    // 1. Live Stripe Connect Transfer / Payout (Instant Cash App Card/Routing, Debit Card, & Bank)
+    if (rdm.method === 'stripe_bank' && this.stripe.enabled && rdm.destination.startsWith('acct_')) {
+      try {
+        const stripeOut = await this.stripe.createPayoutOrTransfer({
+          amountUsd: rdm.amountUsd,
+          destination: rdm.destination,
+          redemptionId: rdm.id,
+        });
+        const receiptId = String(stripeOut?.id || '').trim();
+        if (receiptId) {
+          return this.store.transaction(() => {
+            const cur = this.store.get('redemptions', rdm.id);
+            if (!cur || cur.status === 'paid') return null;
+            const claimKey = `payout_stripe:${receiptId.toLowerCase()}`;
+            if (!this.store.get('claimed_tx', claimKey)) {
+              this.store.insert('claimed_tx', claimKey, {
+                kind: 'payout',
+                refId: cur.id,
+                userId: cur.userId,
+                at: new Date().toISOString(),
+              });
+            }
+            const balance = this.wallet.settleRedemptionSync(cur.userId, cur.amountCents, {
+              redemptionId: cur.id,
+              method: cur.method,
+              receipt: receiptId,
+              paidBy: 'auto_stripe',
+            });
+            Object.assign(cur, {
+              status: 'paid',
+              txHashOrReceipt: receiptId,
+              paidAt: new Date().toISOString(),
+              paidBy: 'auto_stripe',
+            });
+            this.store.put('redemptions', cur.id, cur);
+            return {
+              redemption: PaymentsService._publicRedemption(cur),
+              balance,
+              autoPaid: true,
+            };
+          });
+        }
+      } catch (err) {
+        const cur = this.store.get('redemptions', rdm.id);
+        if (cur) {
+          cur.autoAttemptNote = String(err?.message || 'Stripe transfer deferred');
+          this.store.put('redemptions', cur.id, cur);
+        }
+      }
+    }
+
+    // 2. Optional HMAC-signed automated treasury / gift-card fulfillment webhook
+    if (this.autoPayoutWebhookUrl) {
+      try {
+        const payloadStr = JSON.stringify({
+          redemptionId: rdm.id,
+          userId: rdm.userId,
+          method: rdm.method,
+          cryptoAsset: rdm.cryptoAsset,
+          giftCardBrand: rdm.giftCardBrand,
+          destination: rdm.destination,
+          amountUsd: rdm.amountUsd,
+          amountSC: rdm.amountSC,
+          timestamp: new Date().toISOString(),
+        });
+        const sig = crypto
+          .createHmac('sha256', String(this.ledger?.ledgerSecret || 'blinko'))
+          .update(payloadStr)
+          .digest('hex');
+        const res = await this.fetch(this.autoPayoutWebhookUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Blinko-Signature': sig,
+          },
+          body: payloadStr,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const receiptId = String(data?.txHash || data?.receipt || '').trim();
+          if (data?.paid && receiptId.length >= 4) {
+            return this.store.transaction(() => {
+              const cur = this.store.get('redemptions', rdm.id);
+              if (!cur || cur.status === 'paid') return null;
+              const claimKey = `payout_${cur.method}:${receiptId.toLowerCase()}`;
+              this.store.insert('claimed_tx', claimKey, {
+                kind: 'payout',
+                refId: cur.id,
+                userId: cur.userId,
+                at: new Date().toISOString(),
+              });
+              const asset = cur.method === 'crypto' && cur.cryptoAsset ? getAsset(cur.cryptoAsset) : null;
+              const balance = this.wallet.settleRedemptionSync(cur.userId, cur.amountCents, {
+                redemptionId: cur.id,
+                method: cur.method,
+                receipt: receiptId,
+                paidBy: 'auto_webhook',
+              });
+              Object.assign(cur, {
+                status: 'paid',
+                txHashOrReceipt: receiptId,
+                explorerUrl: asset ? `${asset.explorerTx}${receiptId}` : null,
+                paidAt: new Date().toISOString(),
+                paidBy: 'auto_webhook',
+              });
+              this.store.put('redemptions', cur.id, cur);
+              return {
+                redemption: PaymentsService._publicRedemption(cur),
+                balance,
+                autoPaid: true,
+              };
+            });
+          }
+        }
+      } catch {}
+    }
+
+    return null;
   }
 
   static _publicRedemption(r) {

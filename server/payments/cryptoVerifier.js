@@ -1,5 +1,5 @@
 // ============================================================================
-// STRICT ON-CHAIN TRANSFER VERIFIER (server-side only)
+// STRICT ON-CHAIN TRANSFER VERIFIER & HANDS-FREE ADDRESS AUTO-SCANNER
 // ============================================================================
 const ERC20_TRANSFER_TOPIC0 = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 
@@ -71,6 +71,122 @@ export class CryptoVerifier {
     if (asset.chain === 'ethereum') return this._verifyEthereum(asset, hash, recipient);
     if (asset.chain === 'solana') return this._verifySolana(asset, hash, recipient);
     throw new Error(`Unsupported chain ${asset.chain}`);
+  }
+
+  /**
+   * Automatically scans recent incoming transactions on the receiving wallet address
+   * to detect unique micro-tagged crypto deposits without requiring the player to paste a txHash!
+   */
+  async scanAddressForDeposit({ asset, recipient, minRawUnits, maxRawUnits, sinceUnixSec, isClaimedFn }) {
+    try {
+      if (asset.chain === 'bitcoin') {
+        return await this._scanBitcoinAddress({ recipient, minRawUnits, maxRawUnits, sinceUnixSec, isClaimedFn });
+      }
+      if (asset.chain === 'solana') {
+        return await this._scanSolanaAddress({ asset, recipient, minRawUnits, maxRawUnits, sinceUnixSec, isClaimedFn });
+      }
+      if (asset.chain === 'ethereum') {
+        return await this._scanEthereumAddress({ asset, recipient, minRawUnits, maxRawUnits, sinceUnixSec, isClaimedFn });
+      }
+    } catch {}
+    return null;
+  }
+
+  async _scanBitcoinAddress({ recipient, minRawUnits, maxRawUnits, sinceUnixSec, isClaimedFn }) {
+    const target = recipient.toLowerCase();
+    for (const base of endpoints(this.env, 'BTC_API_URLS', 'BTC_API_URL')) {
+      try {
+        const txs = await this._fetchJson(`${base}/address/${recipient}/txs`);
+        if (!Array.isArray(txs)) continue;
+        for (const tx of txs.slice(0, 20)) {
+          const txid = String(tx.txid || '');
+          if (!txid || isClaimedFn?.(txid)) continue;
+          if (tx.status?.block_time && tx.status.block_time < sinceUnixSec) continue;
+          let sats = 0n;
+          for (const out of tx.vout || []) {
+            if (String(out.scriptpubkey_address || '').toLowerCase() === target) {
+              sats += BigInt(out.value || 0);
+            }
+          }
+          if (sats >= minRawUnits && sats <= maxRawUnits) {
+            return txid;
+          }
+        }
+        return null;
+      } catch {}
+    }
+    return null;
+  }
+
+  async _scanSolanaAddress({ asset, recipient, minRawUnits, maxRawUnits, sinceUnixSec, isClaimedFn }) {
+    const urls = endpoints(this.env, 'SOLANA_RPC_URLS', 'SOLANA_RPC_URL');
+    let lookupAddr = recipient;
+    if (asset.tokenMint) {
+      const tokenAccs = await this._rpc(urls, 'getTokenAccountsByOwner', [
+        recipient,
+        { mint: asset.tokenMint },
+        { encoding: 'jsonParsed' },
+      ]);
+      const firstPubkey = tokenAccs?.value?.[0]?.pubkey;
+      if (firstPubkey) lookupAddr = firstPubkey;
+    }
+    const sigs = await this._rpc(urls, 'getSignaturesForAddress', [lookupAddr, { limit: 10 }]);
+    if (!Array.isArray(sigs)) return null;
+    for (const item of sigs) {
+      if (!item?.signature || item.err) continue;
+      if (item.blockTime && item.blockTime < sinceUnixSec) continue;
+      if (isClaimedFn?.(item.signature)) continue;
+      const v = await this._verifySolana(asset, item.signature, recipient);
+      if (v.found && v.success && v.amountRaw >= minRawUnits && v.amountRaw <= maxRawUnits) {
+        return item.signature;
+      }
+    }
+    return null;
+  }
+
+  async _scanEthereumAddress({ asset, recipient, minRawUnits, maxRawUnits, sinceUnixSec, isClaimedFn }) {
+    const urls = endpoints(this.env, 'ETH_RPC_URLS', 'ETH_RPC_URL');
+    const target = recipient.toLowerCase();
+    if (asset.tokenContract) {
+      const headHex = await this._rpc(urls, 'eth_blockNumber', []);
+      const head = parseInt(headHex, 16);
+      const fromBlock = '0x' + Math.max(0, head - 320).toString(16);
+      const paddedTo = '0x' + target.slice(2).padStart(64, '0');
+      const logs = await this._rpc(urls, 'eth_getLogs', [
+        {
+          fromBlock,
+          toBlock: 'latest',
+          address: asset.tokenContract,
+          topics: [ERC20_TRANSFER_TOPIC0, null, paddedTo],
+        },
+      ]);
+      if (!Array.isArray(logs)) return null;
+      for (const log of logs.slice(-15).reverse()) {
+        const txHash = String(log.transactionHash || '');
+        if (!txHash || isClaimedFn?.(txHash)) continue;
+        const raw = BigInt(log.data || '0x0');
+        if (raw >= minRawUnits && raw <= maxRawUnits) {
+          return txHash;
+        }
+      }
+      return null;
+    }
+
+    // Native ETH incoming scan via Blockscout v2 indexer + RPC verification in caller
+    const data = await this._fetchJson(
+      `https://eth.blockscout.com/api/v2/addresses/${recipient}/transactions?filter=to`
+    );
+    const items = Array.isArray(data?.items) ? data.items : [];
+    for (const item of items.slice(0, 15)) {
+      const txHash = String(item.hash || '');
+      if (!txHash || isClaimedFn?.(txHash)) continue;
+      if (item.timestamp && Date.parse(item.timestamp) / 1000 < sinceUnixSec) continue;
+      const val = BigInt(item.value || '0');
+      if (val >= minRawUnits && val <= maxRawUnits) {
+        return txHash;
+      }
+    }
+    return null;
   }
 
   async _verifyBitcoin(txid, recipient) {

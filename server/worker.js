@@ -3,7 +3,7 @@ import { ApiRouter } from './apiRouter.js';
 import { SqlStore, createDurableObjectDriver } from './store/Store.js';
 
 const STATIC_CSP =
-  "default-src 'self'; script-src 'self' https://secure.nmi.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://secure.nmi.com; frame-src https://secure.nmi.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://checkout.stripe.com";
+  "default-src 'self'; script-src 'self' https://secure.nmi.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://secure.nmi.com; frame-src https://secure.nmi.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://checkout.stripe.com https://connect.stripe.com";
 
 function parseGeoEnforce(env) {
   const rawGeo = String(env?.GEO_ENFORCE ?? '').trim();

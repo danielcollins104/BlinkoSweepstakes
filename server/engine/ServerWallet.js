@@ -359,6 +359,27 @@ export class ServerWallet {
     });
   }
 
+  reversePaidRedemptionSync(userId, amountCents, metadata = {}) {
+    return this.store.transaction(() => {
+      const acc = this._load(userId);
+      if (acc.redeemedCents < amountCents) throw new Error('Settled redemption balance mismatch');
+      const before = acc.scCents;
+      acc.redeemedCents -= amountCents;
+      acc.scCents += amountCents;
+      this._save(acc);
+      this.ledger.append({
+        userId,
+        type: 'REDEMPTION_REFUNDED',
+        currency: 'SC',
+        amount: ServerWallet.fromCents(amountCents),
+        balanceBefore: ServerWallet.fromCents(before),
+        balanceAfter: ServerWallet.fromCents(acc.scCents),
+        metadata: { ...metadata, amountCents, reversedSettledPayout: true },
+      });
+      return ServerWallet.view(acc);
+    });
+  }
+
   adminAdjustSync(userId, currency, amount, metadata = {}) {
     const isSC = currency === 'SC';
     return this.store.transaction(() => {

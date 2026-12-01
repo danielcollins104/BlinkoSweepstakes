@@ -412,17 +412,8 @@ export class ApiRouter {
       if (path === '/api/deposits/crypto/status' && (upperMethod === 'POST' || upperMethod === 'GET')) {
         const s = player();
         const id = b.depositId || query.depositId;
-        const d = P.getDepositForUser(s, id);
-        if (d.txHash && ['awaiting_payment', 'confirming'].includes(d.status)) {
-          const res = await P.submitCryptoTx(s, { depositId: id, txHash: d.txHash });
-          return reply(200, { success: true, ...res });
-        }
-        return reply(200, {
-          success: true,
-          deposit: P._publicDeposit(d),
-          credited: d.status === 'credited',
-          balance: d.status === 'credited' ? S.wallet.getAccount(s.userId) : undefined,
-        });
+        const res = await P.autoScanCryptoDeposit(s, id);
+        return reply(200, { success: true, ...res });
       }
 
       if (path === '/api/deposits/crypto/mine' && upperMethod === 'GET') {
@@ -446,8 +437,13 @@ export class ApiRouter {
       }
 
       if (path === '/api/orders/cashapp/sent' && upperMethod === 'POST') {
-        const updated = P.markCashAppOrderSent(player(), b);
-        return reply(200, { success: true, order: P.publicOrder(updated) });
+        const res = await P.markCashAppOrderSent(player(), b);
+        return reply(200, {
+          success: true,
+          order: P.publicOrder(res.order),
+          autoCredited: Boolean(res.autoCredited),
+          balance: res.balance,
+        });
       }
 
       if (path === '/api/orders/cashapp/status' && (upperMethod === 'GET' || upperMethod === 'POST')) {
@@ -485,6 +481,16 @@ export class ApiRouter {
         return reply(200, { success: true, ...res });
       }
 
+      if (path === '/api/payments/stripe/connect-onboard' && upperMethod === 'POST') {
+        const res = await P.createStripePayoutOnboarding(player(), { isSecure }, geo);
+        return reply(200, { success: true, ...res });
+      }
+
+      if (path === '/api/payments/stripe/connect-status' && upperMethod === 'GET') {
+        const res = await P.getStripePayoutStatus(player());
+        return reply(200, { success: true, ...res });
+      }
+
       // KYC & PAYOUTS
       if (path === '/api/kyc/submit' && upperMethod === 'POST') {
         return reply(200, { success: true, ...P.submitKyc(player(), b, geo) });
@@ -495,7 +501,7 @@ export class ApiRouter {
       }
 
       if (path === '/api/redeem' && upperMethod === 'POST') {
-        const res = P.requestRedemption(player(), b, geo);
+        const res = await P.requestRedemption(player(), b, geo);
         return reply(200, { success: true, ...res });
       }
 

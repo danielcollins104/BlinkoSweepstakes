@@ -64,6 +64,8 @@ export const apiClient = {
   chargeNmiCard: (payload) => request('/api/payments/card/charge', { method: 'POST', body: payload }),
   createStripeCheckout: (payload) => request('/api/payments/stripe/checkout', { method: 'POST', body: payload }),
   confirmStripeSession: (payload) => request('/api/payments/stripe/confirm', { method: 'POST', body: payload }),
+  createStripeConnectOnboard: () => request('/api/payments/stripe/connect-onboard', { method: 'POST' }),
+  getStripeConnectStatus: () => request('/api/payments/stripe/connect-status'),
 
   // KYC & Payouts
   getKycStatus: () => request('/api/kyc/status'),

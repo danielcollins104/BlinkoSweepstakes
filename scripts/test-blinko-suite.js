@@ -110,10 +110,22 @@ await test('Full Security Boundaries + Anti-Hack Red Team + All Crypto & Cash Ap
         blockTime,
       };
     },
+    async scanAddressForDeposit({ isClaimedFn }) {
+      const candidate = this._autoScanTxHash || null;
+      if (candidate && !isClaimedFn?.(candidate)) return candidate;
+      return null;
+    },
   };
 
   let lastStripeBody = '';
+  let transferSeq = 0;
   const mockStripeFetch = async (url, init) => {
+    if (url === 'https://cash.app/payments/ca_auto_verified_2026') {
+      return new Response(
+        '<html><body>Payment Sent $4.99 to $Jimboxx1953 - Status: COMPLETED</body></html>',
+        { status: 200, headers: { 'content-type': 'text/html' } }
+      );
+    }
     if (url.endsWith('/checkout/sessions') && init.method === 'POST') {
       lastStripeBody = String(init.body || '');
       return new Response(
@@ -127,8 +139,30 @@ await test('Full Security Boundaries + Anti-Hack Red Team + All Crypto & Cash Ap
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     }
+    if (url.endsWith('/accounts') && init.method === 'POST') {
+      return new Response(
+        JSON.stringify({ id: 'acct_auto_express_01', details_submitted: true, capabilities: { transfers: 'active' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (url.includes('/accounts/acct_auto_express_01')) {
+      return new Response(
+        JSON.stringify({ id: 'acct_auto_express_01', details_submitted: true, capabilities: { transfers: 'active' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/account_links') && init.method === 'POST') {
+      return new Response(
+        JSON.stringify({ url: 'https://connect.stripe.com/setup/e/acct_auto_express_01/abc' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
     if (url.endsWith('/transfers')) {
-      return new Response(JSON.stringify({ id: 'tr_live_98765' }), { status: 200 });
+      transferSeq += 1;
+      return new Response(
+        JSON.stringify({ id: `tr_live_98765_${transferSeq}` }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
     }
     return new Response(JSON.stringify({ error: { message: 'Unexpected URL' } }), { status: 404 });
   };
@@ -525,15 +559,60 @@ await test('Full Security Boundaries + Anti-Hack Red Team + All Crypto & Cash Ap
   );
   assert.equal(dupReceiptTry.status, 400);
 
-  // Stripe Checkout MUST ignore spoofed client origin and use configured PUBLIC_ORIGIN
+  // Hands-free Crypto Auto-Scan (player NEVER pastes txHash — status poll auto-detects & credits!)
+  const autoScanQuote = await router.handleRequest(
+    'POST',
+    '/api/deposits/crypto',
+    { ...csrf, cookie: playerCookie },
+    { packageId: 'pkg_couch_starter', asset: 'BTC' }
+  );
+  assert.equal(autoScanQuote.status, 201);
+  mockVerifier._autoScanTxHash = 'f'.repeat(64);
+  mockVerifier._nextAmountUnits = parseDisplayUnits(autoScanQuote.body.deposit.amount, 8);
+  mockVerifier._nextConfirmations = 2;
+  mockVerifier._nextBlockTime = Math.floor(Date.now() / 1000);
+  const autoScanPoll = await router.handleRequest(
+    'GET',
+    '/api/deposits/crypto/status',
+    { cookie: playerCookie },
+    {},
+    { query: new URLSearchParams({ depositId: autoScanQuote.body.deposit.id }) }
+  );
+  assert.equal(autoScanPoll.status, 200);
+  assert.equal(autoScanPoll.body.credited, true, 'Hands-free crypto auto-scanner credited BTC without txHash input');
+  mockVerifier._autoScanTxHash = null;
+
+  // Hands-free Cash App Web-Receipt Auto-Verification (zero admin clicking!)
+  const autoCaOrd = await router.handleRequest(
+    'POST',
+    '/api/orders/cashapp',
+    { ...csrf, cookie: playerCookie },
+    { packageId: 'pkg_couch_starter', senderTag: '$AutoBuyer' }
+  );
+  const autoCaSent = await router.handleRequest(
+    'POST',
+    '/api/orders/cashapp/sent',
+    { ...csrf, cookie: playerCookie },
+    {
+      orderId: autoCaOrd.body.order.id,
+      senderTag: '$AutoBuyer',
+      receiptRef: 'https://cash.app/payments/ca_auto_verified_2026',
+    }
+  );
+  assert.equal(autoCaSent.status, 200);
+  assert.equal(autoCaSent.body.autoCredited, true, 'Cash App web receipt verified & credited automatically');
+  assert.equal(autoCaSent.body.order.status, 'confirmed');
+
+  // Instant Cash App Pay via Stripe Checkout (preferredMethod: 'cashapp')
   const strChk = await router.handleRequest(
     'POST',
     '/api/payments/stripe/checkout',
     { ...csrf, cookie: playerCookie },
-    { packageId: 'pkg_embassy_viral', origin: 'https://evil-attacker.example' }
+    { packageId: 'pkg_embassy_viral', preferredMethod: 'cashapp', origin: 'https://evil-attacker.example' }
   );
   assert.equal(strChk.status, 201);
   assert.ok(!lastStripeBody.includes('evil-attacker.example'));
+  assert.ok(lastStripeBody.includes('payment_method_types%5B0%5D=cashapp'), 'Cash App Pay requested in Stripe Checkout');
   assert.ok(lastStripeBody.includes(encodeURIComponent('https://blinkosweepstakes.oopsiwon.com')));
 
   const whPayload = JSON.stringify({
@@ -611,7 +690,7 @@ await test('Full Security Boundaries + Anti-Hack Red Team + All Crypto & Cash Ap
   );
   assert.equal(kycRestricted.status, 451);
 
-  // Valid KYC submission + operator approval
+  // Valid KYC submission -> 100% AUTOMATIC VERIFICATION (zero admin wait!)
   const kycOk = await router.handleRequest(
     'POST',
     '/api/kyc/submit',
@@ -619,14 +698,24 @@ await test('Full Security Boundaries + Anti-Hack Red Team + All Crypto & Cash Ap
     { legalName: 'Jane Doe', dob: '1995-04-12', address: { line1: '1 Main St', city: 'Austin', state: 'TX', zip: '78701' } }
   );
   assert.equal(kycOk.status, 200);
+  assert.equal(kycOk.body.status, 'verified', 'Clean KYC automatically verified');
+  assert.equal(kycOk.body.autoVerified, true);
 
-  const kycApprove = await router.handleRequest(
+  // Self-serve Stripe Connect Express onboarding links player account automatically
+  const onboardRes = await router.handleRequest(
     'POST',
-    '/api/admin/kyc/decide',
-    { ...csrf, cookie: adminCookie },
-    { userId: reg.body.user.id, decision: 'verified' }
+    '/api/payments/stripe/connect-onboard',
+    { ...csrf, cookie: playerCookie },
+    {}
   );
-  assert.equal(kycApprove.status, 200);
+  assert.equal(onboardRes.status, 200);
+  assert.equal(onboardRes.body.accountId, 'acct_auto_express_01');
+  assert.ok(onboardRes.body.onboardingUrl.startsWith('https://connect.stripe.com/'));
+
+  const connectSt = await router.handleRequest('GET', '/api/payments/stripe/connect-status', { cookie: playerCookie });
+  assert.equal(connectSt.status, 200);
+  assert.equal(connectSt.body.connected, true);
+  assert.equal(connectSt.body.payoutsReady, true);
 
   // Anti-Hack: Second account attempting to submit KYC with Jane Doe's verified identity is blocked (409)
   const sybilCookie = extractCookie(syb1, 'blk_session');
@@ -699,14 +788,16 @@ await test('Full Security Boundaries + Anti-Hack Red Team + All Crypto & Cash Ap
   assert.equal(caPaid.status, 200);
   assert.equal(caPaid.body.redemption.status, 'paid');
 
-  // Stripe payout.paid & payout.failed webhooks
+  // Hands-free Automatic Instant Payout via Stripe Connect Express (zero admin clicking!)
   const strPayout1 = await router.handleRequest(
     'POST',
     '/api/redeem',
     { ...csrf, cookie: playerCookie },
-    { amountSC: 50, method: 'stripe_bank', destination: 'acct_player_123' }
+    { amountSC: 50, method: 'stripe_bank' }
   );
   assert.equal(strPayout1.status, 200, JSON.stringify(strPayout1.body));
+  assert.equal(strPayout1.body.autoPaid, true, 'Payout executed automatically via Stripe Connect without admin');
+  assert.equal(strPayout1.body.redemption.status, 'paid');
   const payoutPaidEvt = JSON.stringify({
     id: 'evt_payout_paid_1',
     type: 'payout.paid',

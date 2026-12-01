@@ -84,6 +84,12 @@ export default function App() {
         const params = new URLSearchParams(window.location.search);
         const stripeSessionId = params.get('stripe_session_id');
         const stripeRef = params.get('stripe_ref');
+        const connectReady = params.get('connect_ready');
+        if (connectReady && meRes.user?.role !== 'GUEST') {
+          setCashierTab('redeem');
+          setLiveFlash('INSTANT PAYOUT ACCOUNT LINKED! Automatic prize redemptions unlocked!');
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+        }
         if (stripeSessionId && meRes.user?.role !== 'GUEST') {
           try {
             const conf = await apiClient.confirmStripeSession({

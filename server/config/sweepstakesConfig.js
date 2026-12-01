@@ -46,6 +46,15 @@ export const SWEEPSTAKES_CONFIG = {
 
   redemptionMethods: [
     {
+      id: 'stripe_bank',
+      label: 'Instant Auto-Payout (Cash App Card/Routing, Debit, or Bank)',
+      shortLabel: 'Instant Auto-Payout',
+      minSC: 50.0,
+      bonusRate: 0,
+      eta: '100% Automatic Instant Transfer',
+      badge: '100% AUTO • INSTANT',
+    },
+    {
       id: 'giftcard',
       label: 'Instant Digital Gift Card (+5% Bonus)',
       shortLabel: 'Gift Card (+5%)',
@@ -61,25 +70,16 @@ export const SWEEPSTAKES_CONFIG = {
       minSC: 50.0,
       bonusRate: 0,
       eta: 'Live On-Chain Settlement (0% Fee)',
-      badge: 'FASTEST • 0% FEE',
+      badge: '0% NETWORK FEE',
     },
     {
       id: 'cashapp',
-      label: 'Cash App ($Cashtag) Instant P2P',
-      shortLabel: 'Cash App P2P',
+      label: 'Cash App ($Cashtag) Direct Transfer',
+      shortLabel: 'Cash App $Cashtag',
       minSC: 50.0,
       bonusRate: 0,
-      eta: 'Same-Day Direct Transfer',
+      eta: 'Direct $Cashtag Transfer',
       badge: 'DIRECT $CASHTAG',
-    },
-    {
-      id: 'stripe_bank',
-      label: 'Stripe Express Bank / Debit Payout',
-      shortLabel: 'Stripe Bank',
-      minSC: 50.0,
-      bonusRate: 0,
-      eta: 'Instant / 1-2 Business Days',
-      badge: 'STRIPE CONNECT',
     },
   ],
 
